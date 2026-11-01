@@ -2,4 +2,27 @@
     <string name="app_name">OLStar</string>
     <string name="tagline">Travel &amp; Tour Agency</string>
     <string name="default_notification_channel_id">trip_alerts</string>
+    <string name="vehicle_photo_title">Vehicle inspection</string>
+    <string name="vehicle_photo_instructions">Required: 2 front photos, 2 back photos, 4 left photos, 4 right photos, 2 inside photos, and 1 general inspection video. Capture all 14 photos and the video within the time window above. Keep the plate visible in front and back photos. Every item is mandatory.</string>
+    <string name="vehicle_photo_placeholder">Take a photo</string>
+    <string name="vehicle_photo_take">Take photo</string>
+    <string name="vehicle_photo_retake">Retake photo</string>
+    <string name="vehicle_photo_front">Front</string>
+    <string name="vehicle_photo_back">Back</string>
+    <string name="vehicle_photo_left">Left</string>
+    <string name="vehicle_photo_right">Right</string>
+    <string name="vehicle_photo_slot_label">%1$s Â· Photo %2$d</string>
+    <string name="vehicle_photo_submit">Submit %1$d photos and 1 video</string>
+    <string name="vehicle_photo_retry">Check again</string>
+    <string name="vehicle_photo_checking">Checking your car and photo requirementâ€¦</string>
+    <string name="vehicle_photo_count">%1$d of %2$d required inspection items captured</string>
+    <string name="vehicle_photo_ready_after_deadline">The camera window has closed. All 14 photos and the video were captured in time and can still be submitted.</string>
+    <string name="vehicle_photo_uploading">Uploading inspection item %1$d of %2$d…</string>
+    <string name="vehicle_photo_saving">Saving your vehicle inspection…</string>
+    <string name="vehicle_photo_complete">Vehicle inspection saved. You can now proceed with your trip.</string>
+    <string name="vehicle_photo_required">Submit 2 front, 2 back, 4 left, 4 right, and 2 inside photos plus 1 general inspection video before proceeding with this trip.</string>
+    <string name="vehicle_photo_inside">Inside</string>
+    <string name="vehicle_video_label">General inspection video</string>
+    <string name="vehicle_video_take">Record video</string>
+    <string name="vehicle_video_retake">Record again</string>
 </resources>

@@ -52,7 +52,7 @@
         android:id="@+id/version"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="App Version 2.2b"
+        android:text="App Version 2.3"
         android:textSize="14sp"
         android:textColor="@color/grey"
         app:layout_constraintTop_toBottomOf="@id/tagline"

@@ -82,8 +82,8 @@ public class GasPaymentDialog {
     private static void initCloudinary(Activity activity) {
         try {
             Map<String, Object> config = new HashMap<>();
-            config.put("cloud_name", "dekdyp7bb");
-            config.put("api_key", "214836573954892");
+            config.put("cloud_name", "devyvqaxr");
+            config.put("api_key", "118657613265887");
             MediaManager.init(activity, config);
         } catch (IllegalStateException ignored) {}
     }

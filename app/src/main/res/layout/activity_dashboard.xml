@@ -256,7 +256,7 @@
                         android:textColor="#172747"/>
 
                     <TextView
-                        android:text="2.2b"
+                        android:text="2.3"
                         android:textStyle="bold"
                         android:textSize="22sp"
                         android:layout_height="wrap_content"

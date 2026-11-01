@@ -1,6 +1,7 @@
 package com.zyacodes.olstar.drivers;
 
 import android.Manifest;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.location.Address;
 import android.location.Geocoder;
@@ -11,6 +12,9 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 
@@ -21,6 +25,7 @@ import com.google.android.libraries.navigation.NavigationView;
 import com.google.firebase.database.DatabaseReference;
 import com.google.firebase.database.FirebaseDatabase;
 import com.zyacodes.olstar.R;
+import com.zyacodes.olstar.utils.VehicleInspectionRepository;
 
 import java.util.List;
 import java.util.Locale;
@@ -46,6 +51,12 @@ public class TripActiveActivity extends AppCompatActivity {
     private DatabaseReference statusRef;
     private String tripId;
     private String currentStatus = "";
+    private boolean tripInitialized;
+    private final ActivityResultLauncher<Intent> inspectionLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (result.getResultCode() == RESULT_OK) verifyCarPhotos();
+                else finish();
+            });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,11 +85,41 @@ public class TripActiveActivity extends AppCompatActivity {
                 .child(tripId)
                 .child("status");
 
-        // Request location permission
-        checkLocationPermission();
+        verifyCarPhotos();
+    }
 
-        // Listen to status changes (Confirmed, Arrived, On Route, Completed)
-        listenToStatus();
+    private void verifyCarPhotos() {
+        VehicleInspectionRepository.check(this, tripId, new VehicleInspectionRepository.Callback() {
+            @Override public void onResult(VehicleInspectionRepository.Requirement requirement) {
+                if (isDestroyed() || isFinishing()) return;
+                if (requirement.required && !requirement.submitted) {
+                    String restriction = requirement.captureRestriction();
+                    if (restriction != null) {
+                        showInspectionError(restriction);
+                        return;
+                    }
+                    inspectionLauncher.launch(new Intent(TripActiveActivity.this, VehicleInspectionActivity.class)
+                            .putExtra(VehicleInspectionActivity.EXTRA_TRIP_ID, tripId));
+                } else if (!tripInitialized) {
+                    tripInitialized = true;
+                    checkLocationPermission();
+                    listenToStatus();
+                }
+            }
+
+            @Override public void onError(String message) { showInspectionError(message); }
+        });
+    }
+
+    private void showInspectionError(String message) {
+        if (isDestroyed() || isFinishing()) return;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.vehicle_photo_title)
+                .setMessage(message)
+                .setPositiveButton(R.string.vehicle_photo_retry, (dialog, which) -> verifyCarPhotos())
+                .setNegativeButton("Back to trips", (dialog, which) -> finish())
+                .setOnCancelListener(dialog -> finish())
+                .show();
     }
 
     // ---------------- PERMISSION ----------------

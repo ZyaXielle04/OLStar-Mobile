@@ -1,0 +1,234 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "users": {
+      ".read": true,
+      ".indexOn": [
+        "active",
+        "role",
+        "status",
+        "phone",
+        "firstName",
+        "lastName"
+      ],
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    },
+    "schedules": {
+      ".read": "auth != null",
+      ".indexOn": [
+        "date",
+        "status",
+        "driverId",
+        "passengerId",
+        "time",
+        "tripType"
+      ],
+      "$scheduleId": {
+        ".write": false,
+        "status": {
+          ".write": "auth != null &&\n                     root.child('users')\n                         .child(auth.uid)\n                         .child('phone')\n                         .val() === data.parent()\n                                       .child('current')\n                                       .child('cellPhone')\n                                       .val()"
+        },
+        "clientNoShow": {
+          ".write": "auth != null &&\n                     root.child('users')\n                         .child(auth.uid)\n                         .child('phone')\n                         .val() === data.parent()\n                                       .child('current')\n                                       .child('cellPhone')\n                                       .val()",
+          ".validate": "newData.isBoolean() && newData.val() === true"
+        },
+        "PhotoUrl": {
+          "pendingPhotoUrl": {
+            ".write": "auth != null",
+            ".validate": "newData.isString() && newData.val().matches(/^https?:\\/\\/.+/)"
+          },
+          "confirmedPhotoUrl": {
+            ".write": "auth != null",
+            ".validate": "newData.isString() && newData.val().matches(/^https?:\\/\\/.+/)"
+          },
+          "arrivedPhotoUrl": {
+            ".write": "auth != null",
+            ".validate": "newData.isString() && newData.val().matches(/^https?:\\/\\/.+/)"
+          },
+          "OnRoutePhotoUrl": {
+            ".write": "auth != null",
+            ".validate": "newData.isString() && newData.val().matches(/^https?:\\/\\/.+/)"
+          }
+        }
+      }
+    },
+    "rfidCards": {
+      ".read": "auth != null",
+      ".write": false,
+      ".indexOn": [
+        "cardNumber",
+        "plateNumber",
+        "unitId",
+        "status"
+      ],
+      "$cardId": {
+        ".read": "auth != null",
+        ".write": false,
+        "balance": {
+          ".read": "auth != null",
+          ".write": "auth != null && \n                     root.child('users')\n                         .child(auth.uid)\n                         .child('role')\n                         .val() === 'admin'"
+        },
+        "lastUpdated": {
+          ".read": "auth != null"
+        },
+        "cardNumber": {
+          ".read": "auth != null"
+        },
+        "plateNumber": {
+          ".read": "auth != null"
+        },
+        "unitId": {
+          ".read": "auth != null"
+        },
+        "unitName": {
+          ".read": "auth != null"
+        },
+        "status": {
+          ".read": "auth != null"
+        },
+        "notes": {
+          ".read": "auth != null"
+        },
+        "createdAt": {
+          ".read": "auth != null"
+        }
+      }
+    },
+    "rfidBalanceHistory": {
+      ".read": "auth != null",
+      ".write": "auth != null && \n                 root.child('users')\n                     .child(auth.uid)\n                     .child('role')\n                     .val() === 'admin'",
+      ".indexOn": [
+        "cardId",
+        "plateNumber",
+        "timestamp",
+        "type"
+      ]
+    },
+    "requests": {
+      ".read": "auth != null",
+      ".write": "auth != null",
+      ".indexOn": [
+        "status",
+        "timestamp",
+        "requestedBy",
+        "amount"
+      ]
+    },
+    "pendingBooking": {
+      ".indexOn": [
+        "pendingBookingId"
+      ],
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "pendingBookingId": {
+          ".read": "auth != null && auth.uid === $uid",
+          ".write": "auth != null && auth.uid === $uid"
+        }
+      }
+    },
+    "deductions": {
+      ".indexOn": [
+        "employeeId",
+        "period",
+        "status",
+        "amount",
+        "date"
+      ]
+    },
+    "advances": {
+      ".indexOn": [
+        "employeeId",
+        "status",
+        "repaymentPeriod",
+        "amount",
+        "dateRequested"
+      ]
+    },
+    "salaryRecords": {
+      ".indexOn": [
+        "employeeId",
+        "payPeriod",
+        "paymentStatus",
+        "grossPay",
+        "netPay"
+      ]
+    },
+    "admins": {
+      ".indexOn": [
+        "status",
+        "role",
+        "email",
+        "permissions"
+      ]
+    },
+    "transportUnits": {
+      ".read": "true",
+      ".indexOn": [
+        "unitType",
+        "status",
+        "plateNumber",
+        "driverAssigned",
+        "unitCategory"
+      ]
+    },
+    "bookings": {
+      ".indexOn": [
+        "date",
+        "status",
+        "userId",
+        "driverId",
+        "pickupLocation"
+      ]
+    },
+    "payments": {
+      ".indexOn": [
+        "bookingId",
+        "status",
+        "paymentMethod",
+        "amount",
+        "date"
+      ]
+    },
+    "notifications": {
+      ".indexOn": [
+        "userId",
+        "read",
+        "timestamp",
+        "type"
+      ]
+    },
+    "messages": {
+      ".indexOn": [
+        "senderId",
+        "receiverId",
+        "timestamp",
+        "read"
+      ]
+    },
+    "vehicleInspections": {
+      ".read": "auth != null && root.child('users').child(auth.uid).child('role').val() === 'admin'",
+      "$date": {
+        "$period": {
+          "$normalizedPlate": {
+            "$uid": {
+              ".read": "auth != null && auth.uid === $uid",
+              ".write": "auth != null && auth.uid === $uid"
+            }
+          }
+        }
+      }
+    },
+    "feedback": {
+      ".indexOn": [
+        "bookingId",
+        "userId",
+        "rating",
+        "date"
+      ]
+    }
+  }
+}

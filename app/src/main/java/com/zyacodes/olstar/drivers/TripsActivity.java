@@ -35,6 +35,7 @@ import com.google.firebase.database.*;
 import com.zyacodes.olstar.R;
 import com.zyacodes.olstar.adapters.TripAdapter;
 import com.zyacodes.olstar.models.TripModel;
+import com.zyacodes.olstar.utils.VehicleInspectionRepository;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -61,6 +62,10 @@ public class TripsActivity extends AppCompatActivity {
     private String currentPhotoType;
     private TripModel currentTripForPhoto;
     private ActivityResultLauncher<Intent> cameraLauncher;
+    private ActivityResultLauncher<Intent> inspectionLauncher;
+    private boolean checkingInspection;
+    private TripModel pendingInspectionTrip;
+    private String pendingInspectionPhotoType;
 
     private LinearLayout navDashboard, navTrips, navRequests, navSettings, navHistory;
     private static final int REQUEST_CAMERA_PERMISSION = 101;
@@ -105,6 +110,15 @@ public class TripsActivity extends AppCompatActivity {
         loadRFIDDataAndTrips();
         initCloudinary();
         initCameraLauncher();
+        inspectionLauncher = registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+            TripModel trip = pendingInspectionTrip;
+            String photoType = pendingInspectionPhotoType;
+            pendingInspectionTrip = null;
+            pendingInspectionPhotoType = null;
+            if (result.getResultCode() == RESULT_OK && trip != null && photoType != null) {
+                onTakePhoto(trip, photoType);
+            }
+        });
         displayCurrentDate();
     }
 
@@ -332,8 +346,8 @@ public class TripsActivity extends AppCompatActivity {
     private void initCloudinary() {
         try {
             Map<String, Object> config = new HashMap<>();
-            config.put("cloud_name", "du8zhcq81");
-            config.put("api_key", "541915733168533");
+            config.put("cloud_name", "devyvqaxr");
+            config.put("api_key", "118657613265887");
             MediaManager.init(this, config);
         } catch (IllegalStateException ignored) {}
     }
@@ -462,6 +476,38 @@ public class TripsActivity extends AppCompatActivity {
     }
 
     public void onTakePhoto(TripModel trip, String photoType) {
+        if (checkingInspection) return;
+        checkingInspection = true;
+        VehicleInspectionRepository.check(this, trip.getTripId(), new VehicleInspectionRepository.Callback() {
+            @Override public void onResult(VehicleInspectionRepository.Requirement requirement) {
+                checkingInspection = false;
+                if (isDestroyed() || isFinishing()) return;
+                if (requirement.required && !requirement.submitted) {
+                    String restriction = requirement.captureRestriction();
+                    if (restriction != null) {
+                        Toast.makeText(TripsActivity.this, restriction, Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    pendingInspectionTrip = trip;
+                    pendingInspectionPhotoType = photoType;
+                    Toast.makeText(TripsActivity.this, R.string.vehicle_photo_required, Toast.LENGTH_LONG).show();
+                    inspectionLauncher.launch(new Intent(TripsActivity.this, VehicleInspectionActivity.class)
+                            .putExtra(VehicleInspectionActivity.EXTRA_TRIP_ID, trip.getTripId()));
+                    return;
+                }
+                requestTripPhoto(trip, photoType);
+            }
+
+            @Override public void onError(String message) {
+                checkingInspection = false;
+                if (!isDestroyed() && !isFinishing()) {
+                    Toast.makeText(TripsActivity.this, message, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    private void requestTripPhoto(TripModel trip, String photoType) {
         currentTripForPhoto = trip;
         currentPhotoType = photoType;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
@@ -517,7 +563,7 @@ public class TripsActivity extends AppCompatActivity {
     }
 
     private void uploadPhotoToCloudinary(TripModel trip, String photoType, Uri uri) {
-        MediaManager.get().upload(uri).unsigned("images").callback(new UploadCallback() {
+        MediaManager.get().upload(uri).unsigned("OLStar").callback(new UploadCallback() {
             @Override public void onSuccess(String requestId, Map resultData) {
                 String url = resultData.get("secure_url").toString();
                 schedulesRef.child(trip.getTripId()).child("PhotoUrl").child(photoType).setValue(url).addOnSuccessListener(aVoid -> {

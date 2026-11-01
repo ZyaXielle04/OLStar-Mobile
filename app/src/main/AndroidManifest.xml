@@ -82,6 +82,11 @@
 
         <!-- Activities -->
         <activity
+            android:name=".drivers.VehicleInspectionActivity"
+            android:exported="false"
+            android:parentActivityName=".drivers.TripsActivity" />
+
+        <activity
             android:name=".drivers.HistoryActivity"
             android:exported="false"
             android:parentActivityName=".drivers.DashboardActivity" />
