@@ -1,16 +1,20 @@
 package com.zyacodes.olstar.drivers;
 
 import android.Manifest;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.location.Address;
 import android.location.Geocoder;
-import android.location.Location;
+import android.media.ExifInterface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
@@ -38,22 +42,38 @@ import com.zyacodes.olstar.models.TripModel;
 import com.zyacodes.olstar.utils.VehicleInspectionRepository;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.text.SimpleDateFormat;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class TripsActivity extends AppCompatActivity {
+
+    private static final String KEY_PHOTO_URI = "state_photo_uri";
+    private static final String KEY_PHOTO_TYPE = "state_photo_type";
+    private static final String KEY_PHOTO_TRIP_ID = "state_photo_trip_id";
+
+    // Longest side (px) of the annotated photo that gets saved + uploaded
+    private static final int MAX_PHOTO_SIDE = 2048;
 
     private RecyclerView rvTrips;
     private TripAdapter adapter;
     private List<Object> combinedList;
     private TextView tvEmpty;
     private DatabaseReference schedulesRef;
+    private DatabaseReference rfidRef;
+    private ValueEventListener schedulesListener;
+    private ValueEventListener rfidListener;
+    private DataSnapshot lastSchedulesSnapshot;
     private String driverPhone;
 
     private final ZoneId PH_ZONE = ZoneId.of("Asia/Manila");
@@ -61,6 +81,8 @@ public class TripsActivity extends AppCompatActivity {
     private Uri currentPhotoUri;
     private String currentPhotoType;
     private TripModel currentTripForPhoto;
+    private String pendingTripIdForPhoto;
+    private boolean awaitingPhotoResult;
     private ActivityResultLauncher<Intent> cameraLauncher;
     private ActivityResultLauncher<Intent> inspectionLauncher;
     private boolean checkingInspection;
@@ -72,7 +94,9 @@ public class TripsActivity extends AppCompatActivity {
     private TextView tvDate;
 
     private FusedLocationProviderClient fusedLocationClient;
-    private String currentCoordinates = "Unknown";
+
+    // Background work (image annotation, geocoding, saving)
+    private final ExecutorService bgExecutor = Executors.newSingleThreadExecutor();
 
     // RFID data cache
     private Map<String, RFIDCardData> rfidCache = new HashMap<>();
@@ -91,6 +115,14 @@ public class TripsActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_trips);
 
+        // Restore photo state if the activity was recreated while the camera was open
+        if (savedInstanceState != null) {
+            String uriStr = savedInstanceState.getString(KEY_PHOTO_URI);
+            if (uriStr != null) currentPhotoUri = Uri.parse(uriStr);
+            currentPhotoType = savedInstanceState.getString(KEY_PHOTO_TYPE);
+            pendingTripIdForPhoto = savedInstanceState.getString(KEY_PHOTO_TRIP_ID);
+        }
+
         rvTrips = findViewById(R.id.rvTrips);
         rvTrips.setLayoutManager(new LinearLayoutManager(this));
 
@@ -105,7 +137,7 @@ public class TripsActivity extends AppCompatActivity {
 
         initViews();
         setupBottomNavigation();
-        loadUserFromPrefs();
+        if (!loadUserFromPrefs()) return;
         setupFirebase();
         loadRFIDDataAndTrips();
         initCloudinary();
@@ -120,6 +152,23 @@ public class TripsActivity extends AppCompatActivity {
             }
         });
         displayCurrentDate();
+    }
+
+    @Override
+    protected void onSaveInstanceState(@NonNull Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (currentPhotoUri != null) outState.putString(KEY_PHOTO_URI, currentPhotoUri.toString());
+        if (currentPhotoType != null) outState.putString(KEY_PHOTO_TYPE, currentPhotoType);
+        String tripId = currentTripForPhoto != null ? currentTripForPhoto.getTripId() : pendingTripIdForPhoto;
+        if (tripId != null) outState.putString(KEY_PHOTO_TRIP_ID, tripId);
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (schedulesRef != null && schedulesListener != null) schedulesRef.removeEventListener(schedulesListener);
+        if (rfidRef != null && rfidListener != null) rfidRef.removeEventListener(rfidListener);
+        bgExecutor.shutdown();
     }
 
     private void onClientNoShow(TripModel trip) {
@@ -175,22 +224,25 @@ public class TripsActivity extends AppCompatActivity {
         });
     }
 
-    private void loadUserFromPrefs() {
+    /** @return false if there is no logged-in driver (activity is finishing) */
+    private boolean loadUserFromPrefs() {
         driverPhone = getSharedPreferences("login", MODE_PRIVATE).getString("phone", null);
         if (driverPhone == null) {
             Toast.makeText(this, "Session expired. Please login again.", Toast.LENGTH_LONG).show();
             finish();
+            return false;
         }
+        return true;
     }
 
     private void setupFirebase() {
-        schedulesRef = FirebaseDatabase.getInstance("https://olstar-5e642-default-rtdb.asia-southeast1.firebasedatabase.app/").getReference("schedules");
+        FirebaseDatabase db = FirebaseDatabase.getInstance("https://olstar-5e642-default-rtdb.asia-southeast1.firebasedatabase.app/");
+        schedulesRef = db.getReference("schedules");
+        rfidRef = db.getReference("rfidCards");
     }
 
     private void loadRFIDDataAndTrips() {
-        DatabaseReference rfidRef = FirebaseDatabase.getInstance("https://olstar-5e642-default-rtdb.asia-southeast1.firebasedatabase.app/").getReference("rfidCards");
-
-        rfidRef.addValueEventListener(new ValueEventListener() {
+        rfidListener = new ValueEventListener() {
             @Override
             public void onDataChange(@NonNull DataSnapshot rfidSnapshot) {
                 rfidCache.clear();
@@ -202,18 +254,34 @@ public class TripsActivity extends AppCompatActivity {
                         rfidCache.put(plateNumber, new RFIDCardData(balance != null ? balance : 0.0, lastUpdated != null ? lastUpdated : 0L));
                     }
                 }
-                loadTodayTrips();
+                // Rebuild the list with the new RFID data (no extra listeners attached)
+                if (lastSchedulesSnapshot != null) buildTrips(lastSchedulesSnapshot);
             }
 
             @Override
             public void onCancelled(@NonNull DatabaseError error) {
                 Toast.makeText(TripsActivity.this, "Failed to load RFID data", Toast.LENGTH_SHORT).show();
-                loadTodayTrips();
             }
-        });
+        };
+        rfidRef.addValueEventListener(rfidListener);
+
+        // Attached once; rebuilds whenever schedules change
+        schedulesListener = new ValueEventListener() {
+            @Override
+            public void onDataChange(@NonNull DataSnapshot snapshot) {
+                lastSchedulesSnapshot = snapshot;
+                buildTrips(snapshot);
+            }
+
+            @Override
+            public void onCancelled(@NonNull DatabaseError error) {
+                Toast.makeText(TripsActivity.this, error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        };
+        schedulesRef.addValueEventListener(schedulesListener);
     }
 
-    private void loadTodayTrips() {
+    private void buildTrips(DataSnapshot snapshot) {
         LocalDate today = LocalDate.now(PH_ZONE);
         LocalDate tomorrow = today.plusDays(1);
         LocalDate yesterday = today.minusDays(1);
@@ -221,112 +289,105 @@ public class TripsActivity extends AppCompatActivity {
         DateTimeFormatter timeFormatter = DateTimeFormatter.ofPattern("h:mma", Locale.US);
         DateTimeFormatter dateDisplayFormatter = DateTimeFormatter.ofPattern("EEEE, MMMM d, yyyy", Locale.US);
 
-        schedulesRef.addValueEventListener(new ValueEventListener() {
-            @Override
-            public void onDataChange(@NonNull DataSnapshot snapshot) {
-                List<TripModel> allTodayTrips = new ArrayList<>();
-                List<TripModel> allTomorrowTrips = new ArrayList<>();
-                List<TripModel> allYesterdayTrips = new ArrayList<>();
-                List<TripModel> activeTodayTrips = new ArrayList<>();
-                List<TripModel> activeTomorrowTrips = new ArrayList<>();
-                List<TripModel> activeYesterdayTrips = new ArrayList<>();
+        List<TripModel> allTodayTrips = new ArrayList<>();
+        List<TripModel> allTomorrowTrips = new ArrayList<>();
+        List<TripModel> allYesterdayTrips = new ArrayList<>();
+        List<TripModel> activeTodayTrips = new ArrayList<>();
+        List<TripModel> activeTomorrowTrips = new ArrayList<>();
+        List<TripModel> activeYesterdayTrips = new ArrayList<>();
 
-                for (DataSnapshot sched : snapshot.getChildren()) {
-                    String phone = sched.child("current").child("cellPhone").getValue(String.class);
-                    if (phone == null || !phone.equals(driverPhone)) continue;
+        for (DataSnapshot sched : snapshot.getChildren()) {
+            String phone = sched.child("current").child("cellPhone").getValue(String.class);
+            if (phone == null || !phone.equals(driverPhone)) continue;
 
-                    String dateStr = sched.child("date").getValue(String.class);
-                    String status = sched.child("status").getValue(String.class);
-                    if (dateStr == null) continue;
+            String dateStr = sched.child("date").getValue(String.class);
+            String status = sched.child("status").getValue(String.class);
+            if (dateStr == null) continue;
 
-                    LocalDate tripDate;
-                    try {
-                        tripDate = LocalDate.parse(dateStr);
-                    } catch (Exception e) {
-                        continue;
-                    }
-
-                    String plateNumber = sched.child("plateNumber").getValue(String.class);
-                    RFIDCardData rfidData = rfidCache.get(plateNumber);
-                    double rfidBalance = rfidData != null ? rfidData.balance : 0.0;
-                    long rfidLastUpdated = rfidData != null ? rfidData.lastUpdated : 0L;
-
-                    TripModel trip = new TripModel(
-                            sched.getKey(),
-                            sched.child("pickup").getValue(String.class),
-                            sched.child("dropOff").getValue(String.class),
-                            status,
-                            dateStr,
-                            sched.child("time").getValue(String.class),
-                            sched.child("flightNumber").getValue(String.class),
-                            sched.child("clientName").getValue(String.class),
-                            sched.child("tripType").getValue(String.class),
-                            sched.child("driverRate").getValue(String.class),
-                            sched.child("contactNumber").getValue(String.class),
-                            sched.child("current").child("driverName").getValue(String.class),
-                            driverPhone,
-                            sched.child("transportUnit").getValue(String.class),
-                            sched.child("unitType").getValue(String.class),
-                            plateNumber,
-                            sched.child("color").getValue(String.class),
-                            rfidBalance,
-                            rfidLastUpdated,
-                            sched.child("company").getValue(String.class),
-                            sched.child("pax").getValue(String.class)
-                    );
-
-                    boolean isIncomplete = status != null && !"Completed".equalsIgnoreCase(status) && !"Cancelled".equalsIgnoreCase(status) && !"No Show".equalsIgnoreCase(status);
-
-                    if (tripDate.equals(yesterday)) {
-                        allYesterdayTrips.add(trip);
-                        if (isIncomplete) activeYesterdayTrips.add(trip);
-                    } else if (tripDate.equals(today)) {
-                        allTodayTrips.add(trip);
-                        if (isIncomplete) activeTodayTrips.add(trip);
-                    } else if (tripDate.equals(tomorrow)) {
-                        allTomorrowTrips.add(trip);
-                        if (isIncomplete) activeTomorrowTrips.add(trip);
-                    }
-                }
-
-                sortTripsByTime(allYesterdayTrips, timeFormatter);
-                sortTripsByTime(allTodayTrips, timeFormatter);
-                sortTripsByTime(allTomorrowTrips, timeFormatter);
-                sortTripsByTime(activeYesterdayTrips, timeFormatter);
-                sortTripsByTime(activeTodayTrips, timeFormatter);
-                sortTripsByTime(activeTomorrowTrips, timeFormatter);
-
-                int tripNumber = 1;
-                for (TripModel trip : allYesterdayTrips) trip.setTripNumber(tripNumber++);
-                tripNumber = 1;
-                for (TripModel trip : allTodayTrips) trip.setTripNumber(tripNumber++);
-                tripNumber = 1;
-                for (TripModel trip : allTomorrowTrips) trip.setTripNumber(tripNumber++);
-
-                combinedList.clear();
-                if (!activeYesterdayTrips.isEmpty()) {
-                    combinedList.add("YESTERDAY'S TRIPS (Ongoing) - " + yesterday.format(dateDisplayFormatter));
-                    combinedList.addAll(activeYesterdayTrips);
-                }
-                if (!activeTodayTrips.isEmpty()) {
-                    combinedList.add("TODAY'S TRIPS - " + today.format(dateDisplayFormatter));
-                    combinedList.addAll(activeTodayTrips);
-                }
-                if (!activeTomorrowTrips.isEmpty()) {
-                    combinedList.add("TOMORROW'S TRIPS - " + tomorrow.format(dateDisplayFormatter));
-                    combinedList.addAll(activeTomorrowTrips);
-                }
-
-                adapter.notifyDataSetChanged();
-                tvEmpty.setVisibility(combinedList.isEmpty() ? TextView.VISIBLE : TextView.GONE);
-                rvTrips.setVisibility(combinedList.isEmpty() ? RecyclerView.GONE : RecyclerView.VISIBLE);
+            LocalDate tripDate;
+            try {
+                tripDate = LocalDate.parse(dateStr);
+            } catch (Exception e) {
+                continue;
             }
 
-            @Override
-            public void onCancelled(@NonNull DatabaseError error) {
-                Toast.makeText(TripsActivity.this, error.getMessage(), Toast.LENGTH_LONG).show();
+            String plateNumber = sched.child("plateNumber").getValue(String.class);
+            RFIDCardData rfidData = rfidCache.get(plateNumber);
+            double rfidBalance = rfidData != null ? rfidData.balance : 0.0;
+            long rfidLastUpdated = rfidData != null ? rfidData.lastUpdated : 0L;
+
+            TripModel trip = new TripModel(
+                    sched.getKey(),
+                    sched.child("pickup").getValue(String.class),
+                    sched.child("dropOff").getValue(String.class),
+                    status,
+                    dateStr,
+                    sched.child("time").getValue(String.class),
+                    sched.child("flightNumber").getValue(String.class),
+                    sched.child("clientName").getValue(String.class),
+                    sched.child("tripType").getValue(String.class),
+                    sched.child("driverRate").getValue(String.class),
+                    sched.child("contactNumber").getValue(String.class),
+                    sched.child("current").child("driverName").getValue(String.class),
+                    driverPhone,
+                    sched.child("transportUnit").getValue(String.class),
+                    sched.child("unitType").getValue(String.class),
+                    plateNumber,
+                    sched.child("color").getValue(String.class),
+                    rfidBalance,
+                    rfidLastUpdated,
+                    sched.child("company").getValue(String.class),
+                    sched.child("pax").getValue(String.class)
+            );
+
+            boolean isIncomplete = status != null && !"Completed".equalsIgnoreCase(status) && !"Cancelled".equalsIgnoreCase(status) && !"No Show".equalsIgnoreCase(status);
+
+            if (tripDate.equals(yesterday)) {
+                allYesterdayTrips.add(trip);
+                if (isIncomplete) activeYesterdayTrips.add(trip);
+            } else if (tripDate.equals(today)) {
+                allTodayTrips.add(trip);
+                if (isIncomplete) activeTodayTrips.add(trip);
+            } else if (tripDate.equals(tomorrow)) {
+                allTomorrowTrips.add(trip);
+                if (isIncomplete) activeTomorrowTrips.add(trip);
             }
-        });
+        }
+
+        sortTripsByTime(allYesterdayTrips, timeFormatter);
+        sortTripsByTime(allTodayTrips, timeFormatter);
+        sortTripsByTime(allTomorrowTrips, timeFormatter);
+        sortTripsByTime(activeYesterdayTrips, timeFormatter);
+        sortTripsByTime(activeTodayTrips, timeFormatter);
+        sortTripsByTime(activeTomorrowTrips, timeFormatter);
+
+        int tripNumber = 1;
+        for (TripModel trip : allYesterdayTrips) trip.setTripNumber(tripNumber++);
+        tripNumber = 1;
+        for (TripModel trip : allTodayTrips) trip.setTripNumber(tripNumber++);
+        tripNumber = 1;
+        for (TripModel trip : allTomorrowTrips) trip.setTripNumber(tripNumber++);
+
+        combinedList.clear();
+        if (!activeYesterdayTrips.isEmpty()) {
+            combinedList.add("YESTERDAY'S TRIPS (Ongoing) - " + yesterday.format(dateDisplayFormatter));
+            combinedList.addAll(activeYesterdayTrips);
+        }
+        if (!activeTodayTrips.isEmpty()) {
+            combinedList.add("TODAY'S TRIPS - " + today.format(dateDisplayFormatter));
+            combinedList.addAll(activeTodayTrips);
+        }
+        if (!activeTomorrowTrips.isEmpty()) {
+            combinedList.add("TOMORROW'S TRIPS - " + tomorrow.format(dateDisplayFormatter));
+            combinedList.addAll(activeTomorrowTrips);
+        }
+
+        adapter.notifyDataSetChanged();
+        tvEmpty.setVisibility(combinedList.isEmpty() ? TextView.VISIBLE : TextView.GONE);
+        rvTrips.setVisibility(combinedList.isEmpty() ? RecyclerView.GONE : RecyclerView.VISIBLE);
+
+        // If a photo result arrived before the trips were loaded (activity was recreated), finish it now
+        tryProcessPhotoResult();
     }
 
     private void sortTripsByTime(List<TripModel> trips, DateTimeFormatter timeFormatter) {
@@ -343,97 +404,199 @@ public class TripsActivity extends AppCompatActivity {
         });
     }
 
+    private TripModel findTripById(String tripId) {
+        if (tripId == null) return null;
+        for (Object item : combinedList) {
+            if (item instanceof TripModel && tripId.equals(((TripModel) item).getTripId())) {
+                return (TripModel) item;
+            }
+        }
+        return null;
+    }
+
     private void initCloudinary() {
         try {
             Map<String, Object> config = new HashMap<>();
-            config.put("cloud_name", "devyvqaxr");
-            config.put("api_key", "118657613265887");
+            config.put("cloud_name", "udxn9y84");
+            config.put("api_key", "861863773576875");
             MediaManager.init(this, config);
         } catch (IllegalStateException ignored) {}
     }
 
     private void initCameraLauncher() {
         cameraLauncher = registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
-            if (result.getResultCode() == RESULT_OK && currentTripForPhoto != null && currentPhotoUri != null) {
-                fetchCoordinatesAndAnnotate();
+            if (result.getResultCode() == RESULT_OK && currentPhotoUri != null && currentPhotoType != null) {
+                awaitingPhotoResult = true;
+                tryProcessPhotoResult();
             } else {
                 Toast.makeText(this, "Photo is required!", Toast.LENGTH_SHORT).show();
             }
         });
     }
 
+    /**
+     * Continues the photo flow once we know which trip the photo belongs to.
+     * Normally the trip is already in memory. If the activity was recreated while the camera
+     * was open, the trip is looked up again after the schedules have loaded.
+     */
+    private void tryProcessPhotoResult() {
+        if (!awaitingPhotoResult) return;
+        if (currentTripForPhoto == null) currentTripForPhoto = findTripById(pendingTripIdForPhoto);
+        if (currentTripForPhoto == null) return; // trips not loaded yet; buildTrips() will call us again
+        awaitingPhotoResult = false;
+        fetchCoordinatesAndAnnotate();
+    }
+
     private void fetchCoordinatesAndAnnotate() {
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             fusedLocationClient.getLastLocation().addOnSuccessListener(location -> {
                 if (location != null) {
-                    String coords = location.getLatitude() + ", " + location.getLongitude();
-                    String address = getAddressFromCoordinates(location.getLatitude(), location.getLongitude());
-                    currentCoordinates = coords + " (" + address + ")";
+                    annotateAndSavePhoto(location.getLatitude(), location.getLongitude());
                 } else {
-                    currentCoordinates = "Unknown Location";
+                    annotateAndSavePhoto(null, null);
                 }
-                annotateAndSavePhoto();
-            }).addOnFailureListener(e -> {
-                currentCoordinates = "Unknown Location";
-                annotateAndSavePhoto();
-            });
+            }).addOnFailureListener(e -> annotateAndSavePhoto(null, null));
         } else {
-            currentCoordinates = "Unknown Location";
-            annotateAndSavePhoto();
+            annotateAndSavePhoto(null, null);
         }
     }
 
-    private void annotateAndSavePhoto() {
-        String dateTime = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
-        Bitmap annotatedBitmap = burnTextOnImage(currentPhotoUri, currentTripForPhoto.getDriverName(), currentTripForPhoto.getClientName(), dateTime, currentCoordinates);
+    /** Heavy work (geocoding, decoding, drawing, saving) runs off the main thread. */
+    private void annotateAndSavePhoto(final Double lat, final Double lng) {
+        final Uri src = currentPhotoUri;
+        final TripModel trip = currentTripForPhoto;
+        final String type = currentPhotoType;
+        final String dateTime = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
 
-        if (annotatedBitmap != null) {
+        Toast.makeText(this, "Processing photo...", Toast.LENGTH_SHORT).show();
+
+        bgExecutor.execute(() -> {
+            String coordinates;
+            if (lat != null && lng != null) {
+                coordinates = lat + ", " + lng + " (" + getAddressFromCoordinates(lat, lng) + ")";
+            } else {
+                coordinates = "Unknown Location";
+            }
+
+            Bitmap annotatedBitmap = burnTextOnImage(src, trip.getDriverName(), trip.getClientName(), dateTime, coordinates);
+            if (annotatedBitmap == null) {
+                runOnUiThread(() -> Toast.makeText(this, "Failed to annotate image", Toast.LENGTH_SHORT).show());
+                return;
+            }
+
             try {
                 File annotatedFile = new File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), "OLStar/ANNOTATED_" + System.currentTimeMillis() + ".jpg");
-                if (!annotatedFile.getParentFile().exists()) annotatedFile.getParentFile().mkdirs();
-                FileOutputStream out = new FileOutputStream(annotatedFile);
-                annotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out);
-                out.flush();
-                out.close();
+                File parent = annotatedFile.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (FileOutputStream out = new FileOutputStream(annotatedFile)) {
+                    annotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                    out.flush();
+                }
+                annotatedBitmap.recycle();
+
                 saveImageToGallery(annotatedFile);
-                currentPhotoUri = Uri.fromFile(annotatedFile);
-                uploadPhotoToCloudinary(currentTripForPhoto, currentPhotoType, currentPhotoUri);
+                final Uri annotatedUri = Uri.fromFile(annotatedFile);
+
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    currentPhotoUri = annotatedUri;
+                    uploadPhotoToCloudinary(trip, type, annotatedUri);
+                });
             } catch (IOException e) {
                 e.printStackTrace();
-                Toast.makeText(this, "Failed to save annotated image", Toast.LENGTH_SHORT).show();
+                runOnUiThread(() -> Toast.makeText(this, "Failed to save annotated image", Toast.LENGTH_SHORT).show());
             }
-        } else {
-            Toast.makeText(this, "Failed to annotate image", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    /**
+     * Decodes a downscaled, mutable copy of the image (longest side <= maxSide)
+     * and applies EXIF rotation. Avoids loading the full 12MP photo into memory.
+     */
+    private Bitmap decodeSampled(Uri uri, int maxSide) throws IOException {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            BitmapFactory.decodeStream(in, null, bounds);
         }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+
+        int sample = 1;
+        while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2;
+
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        opts.inMutable = true;
+        opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap bmp;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            bmp = BitmapFactory.decodeStream(in, null, opts);
+        }
+        if (bmp == null) return null;
+
+        // Respect EXIF rotation
+        int degrees = 0;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in != null) {
+                int orientation = new ExifInterface(in).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                if (orientation == ExifInterface.ORIENTATION_ROTATE_90) degrees = 90;
+                else if (orientation == ExifInterface.ORIENTATION_ROTATE_180) degrees = 180;
+                else if (orientation == ExifInterface.ORIENTATION_ROTATE_270) degrees = 270;
+            }
+        } catch (Exception ignored) {}
+
+        if (degrees != 0) {
+            Matrix m = new Matrix();
+            m.postRotate(degrees);
+            Bitmap rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+            if (rotated != bmp) bmp.recycle();
+            bmp = rotated;
+        }
+
+        if (!bmp.isMutable()) {
+            Bitmap copy = bmp.copy(Bitmap.Config.ARGB_8888, true);
+            bmp.recycle();
+            bmp = copy;
+        }
+        return bmp;
     }
 
     private Bitmap burnTextOnImage(Uri photoUri, String driverName, String clientName, String dateTime, String coordinates) {
         try {
-            Bitmap original = MediaStore.Images.Media.getBitmap(getContentResolver(), photoUri);
-            Bitmap mutableBitmap = original.copy(Bitmap.Config.ARGB_8888, true);
-            Canvas canvas = new Canvas(mutableBitmap);
-            Paint paint = new Paint();
+            Bitmap bmp = decodeSampled(photoUri, MAX_PHOTO_SIDE);
+            if (bmp == null) return null;
+
+            Canvas canvas = new Canvas(bmp);
+            float w = bmp.getWidth();
+
+            // Sizes scale with the image width (the old fixed 125px was tuned for a 3060px-wide photo)
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
             paint.setColor(Color.BLACK);
-            paint.setTextSize(125);
-            paint.setAntiAlias(true);
-            paint.setShadowLayer(25f, 10f, 10f, Color.WHITE);
-            int padding = 40;
-            float x, y;
-            List<String> lines = Arrays.asList("Driver: " + driverName, "Client: " + clientName, "Date: " + dateTime, "Coordinates: " + coordinates);
-            y = mutableBitmap.getHeight() - padding;
+            paint.setTextSize(w * 0.04f);
+            paint.setShadowLayer(w * 0.008f, w * 0.003f, w * 0.003f, Color.WHITE);
+            float padding = w * 0.013f;
+            float gap = w * 0.01f;
+
+            List<String> lines = Arrays.asList(
+                    "Driver: " + driverName,
+                    "Client: " + clientName,
+                    "Date: " + dateTime,
+                    "Coordinates: " + coordinates);
+
+            float y = bmp.getHeight() - padding;
             for (int i = lines.size() - 1; i >= 0; i--) {
-                String line = lines.get(i);
-                List<String> wrapped = wrapText(line, paint, mutableBitmap.getWidth() - 2 * padding);
+                List<String> wrapped = wrapText(lines.get(i), paint, w - 2 * padding);
                 for (int j = wrapped.size() - 1; j >= 0; j--) {
                     String wrapLine = wrapped.get(j);
                     float textWidth = paint.measureText(wrapLine);
-                    x = mutableBitmap.getWidth() - textWidth - padding;
+                    float x = w - textWidth - padding;
                     canvas.drawText(wrapLine, x, y, paint);
-                    y -= paint.getTextSize() + 30;
+                    y -= paint.getTextSize() + gap;
                 }
             }
-            return mutableBitmap;
-        } catch (IOException e) {
+            return bmp;
+        } catch (IOException | OutOfMemoryError e) {
             e.printStackTrace();
             return null;
         }
@@ -445,7 +608,7 @@ public class TripsActivity extends AppCompatActivity {
         StringBuilder line = new StringBuilder();
         for (String word : words) {
             if (paint.measureText(line + " " + word) > maxWidth) {
-                lines.add(line.toString());
+                if (line.length() > 0) lines.add(line.toString());
                 line = new StringBuilder(word);
             } else {
                 if (line.length() > 0) line.append(" ");
@@ -456,6 +619,7 @@ public class TripsActivity extends AppCompatActivity {
         return lines;
     }
 
+    /** Blocking network call: only call from a background thread. */
     private String getAddressFromCoordinates(double latitude, double longitude) {
         try {
             Geocoder geocoder = new Geocoder(this, Locale.getDefault());
@@ -509,6 +673,7 @@ public class TripsActivity extends AppCompatActivity {
 
     private void requestTripPhoto(TripModel trip, String photoType) {
         currentTripForPhoto = trip;
+        pendingTripIdForPhoto = trip.getTripId();
         currentPhotoType = photoType;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, REQUEST_CAMERA_PERMISSION);
@@ -550,13 +715,40 @@ public class TripsActivity extends AppCompatActivity {
         return File.createTempFile("PHOTO_" + ts, ".jpg", dir);
     }
 
+    /**
+     * Copies the annotated photo into the public gallery (Pictures/OLStar).
+     * Android 10+ uses MediaStore; older versions use the media scanner.
+     * Safe to call from a background thread.
+     */
     private void saveImageToGallery(File file) {
         try {
-            Intent mediaScanIntent = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE);
-            Uri contentUri = Uri.fromFile(file);
-            mediaScanIntent.setData(contentUri);
-            sendBroadcast(mediaScanIntent);
-            Toast.makeText(this, "Saved to gallery", Toast.LENGTH_SHORT).show();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, file.getName());
+                values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/OLStar");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+                Uri item = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (item == null) return;
+
+                try (OutputStream os = getContentResolver().openOutputStream(item);
+                     InputStream is = new FileInputStream(file)) {
+                    if (os == null) return;
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = is.read(buf)) > 0) os.write(buf, 0, n);
+                }
+
+                values.clear();
+                values.put(MediaStore.Images.Media.IS_PENDING, 0);
+                getContentResolver().update(item, values, null, null);
+            } else {
+                Intent mediaScanIntent = new Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE);
+                mediaScanIntent.setData(Uri.fromFile(file));
+                sendBroadcast(mediaScanIntent);
+            }
+            runOnUiThread(() -> Toast.makeText(this, "Saved to gallery", Toast.LENGTH_SHORT).show());
         } catch (Exception e) {
             e.printStackTrace();
         }

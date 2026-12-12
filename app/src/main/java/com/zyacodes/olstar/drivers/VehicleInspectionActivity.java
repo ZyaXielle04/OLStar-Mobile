@@ -30,6 +30,7 @@ import com.cloudinary.android.callback.ErrorInfo;
 import com.cloudinary.android.callback.UploadCallback;
 import com.google.firebase.database.ServerValue;
 import com.zyacodes.olstar.R;
+import com.zyacodes.olstar.utils.PendingVideoUploader;
 import com.zyacodes.olstar.utils.VehicleInspectionPolicy;
 import com.zyacodes.olstar.utils.VehicleInspectionRepository;
 import com.zyacodes.olstar.utils.VehicleInspectionRepository.Requirement;
@@ -41,6 +42,10 @@ import java.util.Map;
 
 public class VehicleInspectionActivity extends AppCompatActivity {
     public static final String EXTRA_TRIP_ID = "tripId";
+
+    // TODO: put your NEW Cloudinary cloud name here (must match TripsActivity.initCloudinary)
+    private static final String CLOUD_NAME = "YOUR_NEW_CLOUD_NAME";
+
     private static final int MEDIA_COUNT = VehicleInspectionPolicy.MEDIA_COUNT;
     private static final int[] SLOT_IDS = {R.id.vehicleFrontSlot1, R.id.vehicleFrontSlot2,
             R.id.vehicleBackSlot1, R.id.vehicleBackSlot2, R.id.vehicleLeftSlot1,
@@ -66,6 +71,8 @@ public class VehicleInspectionActivity extends AppCompatActivity {
     private int uploadAttempt;
     private long clockTime, clockElapsed;
     private String photoContext;
+    // True when the video was too large or failed to upload and is being held for a later upload
+    private boolean videoHeld;
     private final Handler deadlineHandler = new Handler(Looper.getMainLooper());
     private final Runnable refreshDeadline = () -> {
         if (isDestroyed() || isFinishing() || requirement == null) return;
@@ -131,8 +138,7 @@ public class VehicleInspectionActivity extends AppCompatActivity {
     private void initCloudinary() {
         try {
             Map<String, Object> config = new HashMap<>();
-            config.put("cloud_name", "devyvqaxr");
-            config.put("api_key", "118657613265887");
+            config.put("cloud_name", CLOUD_NAME);
             MediaManager.init(getApplicationContext(), config);
         } catch (IllegalStateException ignored) {
             // The trips screen may already have initialized Cloudinary.
@@ -146,41 +152,41 @@ public class VehicleInspectionActivity extends AppCompatActivity {
         status.setText(R.string.vehicle_photo_checking);
         VehicleInspectionRepository.check(this, getIntent().getStringExtra(EXTRA_TRIP_ID),
                 new VehicleInspectionRepository.Callback() {
-            @Override public void onResult(Requirement result) {
-                if (isDestroyed() || isFinishing()) return;
-                String context = result.window.date + "/" + result.vehicleKey + "/"
-                        + result.window.period + "/" + result.uid;
-                if (!context.equals(photoContext)) {
-                    for (int side = 0; side < MEDIA_COUNT; side++) clearPhoto(side);
-                    deleteCapturedFile(pendingPath);
-                    pendingPath = null;
-                    pendingSide = -1;
-                }
-                photoContext = context;
-                requirement = result;
-                clockTime = result.currentTimeMillis();
-                clockElapsed = SystemClock.elapsedRealtime();
-                if (!result.required || result.submitted) {
-                    finishSuccessfully();
-                    return;
-                }
-                details.setText(result.vehicle + " • " + result.plate + "\n" + result.window.displayLabel());
-                for (int side = 0; side < MEDIA_COUNT; side++) {
-                    if (photoPaths[side] != null && (!result.window.contains(capturedAt[side])
-                            || !new File(photoPaths[side]).isFile())) clearPhoto(side);
-                    renderSlot(side);
-                }
-                showCaptureStatus();
-                updateControls();
-                deadlineHandler.removeCallbacks(refreshDeadline);
-                deadlineHandler.postDelayed(refreshDeadline,
-                        Math.max(0, result.window.endMillis - result.currentTimeMillis() + 1));
-            }
+                    @Override public void onResult(Requirement result) {
+                        if (isDestroyed() || isFinishing()) return;
+                        String context = result.window.date + "/" + result.vehicleKey + "/"
+                                + result.window.period + "/" + result.uid;
+                        if (!context.equals(photoContext)) {
+                            for (int side = 0; side < MEDIA_COUNT; side++) clearPhoto(side);
+                            deleteCapturedFile(pendingPath);
+                            pendingPath = null;
+                            pendingSide = -1;
+                        }
+                        photoContext = context;
+                        requirement = result;
+                        clockTime = result.currentTimeMillis();
+                        clockElapsed = SystemClock.elapsedRealtime();
+                        if (!result.required || result.submitted) {
+                            finishSuccessfully();
+                            return;
+                        }
+                        details.setText(result.vehicle + " • " + result.plate + "\n" + result.window.displayLabel());
+                        for (int side = 0; side < MEDIA_COUNT; side++) {
+                            if (photoPaths[side] != null && (!result.window.contains(capturedAt[side])
+                                    || !new File(photoPaths[side]).isFile())) clearPhoto(side);
+                            renderSlot(side);
+                        }
+                        showCaptureStatus();
+                        updateControls();
+                        deadlineHandler.removeCallbacks(refreshDeadline);
+                        deadlineHandler.postDelayed(refreshDeadline,
+                                Math.max(0, result.window.endMillis - result.currentTimeMillis() + 1));
+                    }
 
-            @Override public void onError(String message) {
-                if (!isDestroyed() && !isFinishing()) showError(message, true);
-            }
-        });
+                    @Override public void onError(String message) {
+                        if (!isDestroyed() && !isFinishing()) showError(message, true);
+                    }
+                });
     }
 
     private void takePhoto(int side) {
@@ -307,7 +313,7 @@ public class VehicleInspectionActivity extends AppCompatActivity {
     private boolean hasAllOnTimeMedia() {
         return requirement != null && mediaCount() == MEDIA_COUNT
                 && VehicleInspectionPolicy.areMediaOnTime(requirement.window, capturedAt,
-                        requirement.currentTimeMillis());
+                requirement.currentTimeMillis());
     }
 
     private void showCaptureStatus() {
@@ -323,6 +329,7 @@ public class VehicleInspectionActivity extends AppCompatActivity {
     private void beginSubmission() {
         if (uploading || !hasAllOnTimeMedia()) return;
         uploading = true;
+        videoHeld = false;
         uploadAttempt++;
         updateControls();
         retry.setVisibility(View.GONE);
@@ -355,6 +362,23 @@ public class VehicleInspectionActivity extends AppCompatActivity {
         });
     }
 
+    /** True if the captured video is larger than what we can upload. */
+    private boolean videoTooLarge() {
+        String path = photoPaths[VehicleInspectionPolicy.VIDEO_INDEX];
+        return path != null && new File(path).length() > PendingVideoUploader.MAX_VIDEO_BYTES;
+    }
+
+    /**
+     * The video can't be uploaded right now (too large or the upload failed).
+     * Keep it, carry on with the remaining uploads, and save the photos without it.
+     */
+    private void holdVideo(int side, int attempt) {
+        videoHeld = true;
+        progress.setProgress(side + 1);
+        status.setText("The video is too large or could not be uploaded now. Saving the photos first...");
+        uploadSide(side + 1, attempt);
+    }
+
     private void uploadSide(int side, int attempt) {
         if (isDestroyed() || isFinishing() || attempt != uploadAttempt) return;
         if (side == MEDIA_COUNT) { saveInspection(); return; }
@@ -363,16 +387,22 @@ public class VehicleInspectionActivity extends AppCompatActivity {
             uploadSide(side + 1, attempt);
             return;
         }
+        final boolean isVideo = side == VehicleInspectionPolicy.VIDEO_INDEX;
+        if (isVideo && videoTooLarge()) {
+            holdVideo(side, attempt);
+            return;
+        }
         status.setText(getString(R.string.vehicle_photo_uploading, side + 1, MEDIA_COUNT));
         try {
             MediaManager.get().upload(photoPaths[side]).unsigned("OLStar").option("resource_type",
-                    side == VehicleInspectionPolicy.VIDEO_INDEX ? "video" : "image").callback(new UploadCallback() {
+                    isVideo ? "video" : "image").callback(new UploadCallback() {
                 @Override public void onSuccess(String requestId, Map resultData) {
                     runOnUiThread(() -> {
                         if (isDestroyed() || isFinishing() || attempt != uploadAttempt) return;
                         Object url = resultData.get("secure_url");
                         if (!(url instanceof String) || !((String) url).startsWith("https://")) {
-                            failSubmission("The inspection upload did not return a valid URL. Please retry.");
+                            if (isVideo) holdVideo(side, attempt);
+                            else failSubmission("The inspection upload did not return a valid URL. Please retry.");
                             return;
                         }
                         uploadedUrls[side] = (String) url;
@@ -383,14 +413,21 @@ public class VehicleInspectionActivity extends AppCompatActivity {
                 }
 
                 @Override public void onError(String requestId, ErrorInfo error) {
+                    android.util.Log.e("CloudinaryUpload", "slot=" + side + " code=" + error.getCode()
+                            + " desc=" + error.getDescription());
                     runOnUiThread(() -> {
-                        if (attempt == uploadAttempt) failSubmission("Inspection upload failed. Your captures are kept here; retry submitting.");
+                        if (attempt != uploadAttempt) return;
+                        if (isVideo) holdVideo(side, attempt);
+                        else failSubmission("Inspection upload failed: " + error.getDescription()
+                                + ". Your captures are kept here; retry submitting.");
                     });
                 }
 
                 @Override public void onReschedule(String requestId, ErrorInfo error) {
                     runOnUiThread(() -> {
-                        if (attempt == uploadAttempt) failSubmission("The upload was interrupted. Reconnect and retry submitting.");
+                        if (attempt != uploadAttempt) return;
+                        if (isVideo) holdVideo(side, attempt);
+                        else failSubmission("The upload was interrupted. Reconnect and retry submitting.");
                     });
                 }
 
@@ -398,7 +435,8 @@ public class VehicleInspectionActivity extends AppCompatActivity {
                 @Override public void onProgress(String requestId, long bytes, long totalBytes) {}
             }).dispatch();
         } catch (RuntimeException error) {
-            failSubmission("Unable to upload the inspection media. Please try again.");
+            if (isVideo) holdVideo(side, attempt);
+            else failSubmission("Unable to upload the inspection media. Please try again.");
         }
     }
 
@@ -456,7 +494,13 @@ public class VehicleInspectionActivity extends AppCompatActivity {
         record.put("windowEnd", requirement.window.endMillis);
         record.put("source", "camera");
         record.put("photos", photos);
-        record.put("video", mediaRecord(VehicleInspectionPolicy.VIDEO_INDEX));
+        if (videoHeld) {
+            // No "video" node yet; PendingVideoUploader adds it once the upload succeeds
+            record.put("videoStatus", "pending");
+        } else {
+            record.put("video", mediaRecord(VehicleInspectionPolicy.VIDEO_INDEX));
+            record.put("videoStatus", "uploaded");
+        }
         record.put("submittedAt", ServerValue.TIMESTAMP);
         record.put("status", "complete");
         if (requirement.driverName.isEmpty()) {
@@ -489,16 +533,37 @@ public class VehicleInspectionActivity extends AppCompatActivity {
     }
 
     private void persistInspectionRecord(Map<String, Object> record) {
-        // One write: a partial upload never satisfies the trip requirement.
+        // One write: a partial photo upload never satisfies the trip requirement.
         requirement.reference.setValue(record)
-                .addOnSuccessListener(unused -> finishSuccessfully())
+                .addOnSuccessListener(unused -> {
+                    boolean videoPending = videoHeld;
+                    if (videoPending) {
+                        // Move the video to app storage so it survives this screen closing;
+                        // it is uploaded later and attached to this record.
+                        boolean queued = PendingVideoUploader.enqueue(getApplicationContext(),
+                                photoPaths[VehicleInspectionPolicy.VIDEO_INDEX],
+                                requirement.reference.toString(),
+                                capturedAt[VehicleInspectionPolicy.VIDEO_INDEX]);
+                        if (queued) photoPaths[VehicleInspectionPolicy.VIDEO_INDEX] = null;
+                    }
+                    finishSuccessfully(videoPending);
+                })
                 .addOnFailureListener(error -> failSubmission("Unable to save the inspection record. Please retry submitting."));
     }
 
     private void finishSuccessfully() {
+        finishSuccessfully(false);
+    }
+
+    private void finishSuccessfully(boolean videoPending) {
         if (isDestroyed() || isFinishing()) return;
         uploading = false;
-        Toast.makeText(this, R.string.vehicle_photo_complete, Toast.LENGTH_LONG).show();
+        if (videoPending) {
+            Toast.makeText(this, "Inspection photos saved. The video will upload later when it can.",
+                    Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, R.string.vehicle_photo_complete, Toast.LENGTH_LONG).show();
+        }
         setResult(RESULT_OK);
         finish();
     }

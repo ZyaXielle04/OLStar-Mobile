@@ -37,7 +37,7 @@ public final class VehicleInspectionPolicy {
     }
     // These times end BOTH the qualifying-trip window and the photo-taking window.
     // Adjust the testing hours below as needed. Set these to 3 and 15 for production.
-    public static final LocalTime MORNING_CUTOFF = LocalTime.of(3, 0);
+    public static final LocalTime MORNING_CUTOFF = LocalTime.of(8, 0);
     public static final LocalTime AFTERNOON_CUTOFF = LocalTime.of(15, 0);
 
     private VehicleInspectionPolicy() {}
